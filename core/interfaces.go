@@ -341,6 +341,17 @@ type AskQuestionCardSender interface {
 	SendAskQuestionCard(ctx context.Context, replyCtx any, texts AskQuestionCardTexts, q UserQuestion, qIdx int) error
 }
 
+// AskQuestionCardExpirer is an optional interface for platforms that can
+// retire an already-sent ask-question card (one sent via
+// AskQuestionCardSender): patch it into a non-interactive expired state and
+// stop accepting its one-time tokens, so a late click can no longer answer
+// anything. notice is the pre-localized text to render in the expired card;
+// the engine separately notifies the conversation, so implementations must not
+// post their own user-facing message.
+type AskQuestionCardExpirer interface {
+	ExpireAskQuestionCard(ctx context.Context, replyCtx any, notice string) error
+}
+
 // CardNavigationHandler is called by platforms to render a card for in-place
 // card updates (e.g. Feishu card.action.trigger callback). The action string
 // uses prefixes like "nav:/model" or "act:/model 3".

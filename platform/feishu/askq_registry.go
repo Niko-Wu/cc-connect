@@ -30,6 +30,7 @@ type askqClaim struct {
 	question      string // for the confirmation card
 	issuedBy      string // operator open_id, recorded for auditing
 	issuedAt      time.Time
+	messageID     string // the card message, so an expired card can be patched
 	consumed      bool
 	expiredNotice string // localized rejection text, captured at send time
 	tooLongNotice string // localized rejection text, captured at send time
@@ -124,6 +125,48 @@ func (r *askqRegistry) claim(token string) (*askqClaim, bool) {
 		return nil, false
 	}
 	c.consumed = true
+	return c, true
+}
+
+// bindMessage records the sent card's message id so the card can later be
+// patched into an expired state. Called after the send succeeds; a missing id
+// leaves the claim valid but unpatchable.
+func (r *askqRegistry) bindMessage(token, messageID string) {
+	if r == nil || token == "" || messageID == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.live[token]; ok {
+		c.messageID = messageID
+	}
+}
+
+// expire consumes the live claim for a session and rewrites its rejection
+// notice, returning it so the caller can patch the card. False when there is
+// no live claim (nothing pending, already answered, or already expired), which
+// keeps repeated expiry calls idempotent.
+func (r *askqRegistry) expire(sessionKey, notice string) (*askqClaim, bool) {
+	if r == nil || sessionKey == "" {
+		return nil, false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	token, ok := r.index[sessionKey]
+	if !ok {
+		return nil, false
+	}
+	c, ok := r.live[token]
+	if !ok || c.consumed || time.Since(c.issuedAt) > askqClaimTTL {
+		return nil, false
+	}
+	c.consumed = true
+	if notice != "" {
+		// A late click on the retired card reports why it expired, not the
+		// generic "already answered or inactive" notice.
+		c.expiredNotice = notice
+		r.lastNotice = notice
+	}
 	return c, true
 }
 

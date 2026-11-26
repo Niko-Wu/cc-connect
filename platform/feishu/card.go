@@ -494,10 +494,66 @@ func (p *interactivePlatform) SendAskQuestionCard(ctx context.Context, rctx any,
 	if err != nil {
 		return fmt.Errorf("%s: marshal ask-question card: %w", p.tag(), err)
 	}
+	var msgID string
 	if !p.noReplyToTrigger && p.shouldReplyInThread(rc) {
-		return p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, string(cardJSON))
+		msgID, err = p.replyMessageWithID(ctx, rc, larkim.MsgTypeInteractive, string(cardJSON))
+	} else {
+		msgID, err = p.createMessageWithID(ctx, rc.chatID, rc.receiveIDType, larkim.MsgTypeInteractive, string(cardJSON), "send ask-question card")
 	}
-	return p.createMessage(ctx, rc.chatID, rc.receiveIDType, larkim.MsgTypeInteractive, string(cardJSON), "send ask-question card")
+	if err != nil {
+		return err
+	}
+	// Remember the card message so the engine can retire it once the answer
+	// window closes; without the id the card could only be token-invalidated,
+	// not visually expired.
+	p.askq.bindMessage(token, msgID)
+	return nil
+}
+
+// ExpireAskQuestionCard implements core.AskQuestionCardExpirer: it consumes
+// the live claim for the session (so later clicks are rejected as stale/done)
+// and patches the original card into a grey, element-free state that cannot be
+// clicked or submitted. notice is pre-localized by the engine; the engine
+// posts the chat-facing notice itself. No-op when nothing is pending or the
+// card message id was never captured, which keeps repeated calls idempotent.
+func (p *interactivePlatform) ExpireAskQuestionCard(ctx context.Context, rctx any, notice string) error {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
+	}
+	claim, ok := p.askq.expire(rc.sessionKey, notice)
+	if !ok || claim == nil || claim.messageID == "" {
+		return nil
+	}
+	cardJSON, err := json.Marshal(expiredAskQuestionCard(claim.question, notice))
+	if err != nil {
+		return fmt.Errorf("%s: marshal expired ask-question card: %w", p.tag(), err)
+	}
+	if err := p.patchCardMessage(ctx, claim.messageID, string(cardJSON)); err != nil {
+		return fmt.Errorf("%s: patch expired ask-question card: %w", p.tag(), err)
+	}
+	return nil
+}
+
+// expiredAskQuestionCard renders the retired question as a schema 2.0 card
+// with no buttons, inputs or forms: an old card that is still on screen can be
+// tapped again, so nothing interactive may remain.
+func expiredAskQuestionCard(question, notice string) map[string]any {
+	body := notice
+	if question != "" {
+		body = "**" + question + "**\n\n" + notice
+	}
+	return map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{"update_multi": true},
+		"header": map[string]any{
+			"title":    plainText("⏳"),
+			"template": "grey",
+		},
+		"body": map[string]any{"elements": []map[string]any{
+			{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": body}},
+		}},
+	}
 }
 
 // buildAskQuestionCard2 builds the Feishu card schema 2.0 map for an

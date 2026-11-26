@@ -463,6 +463,7 @@ const (
 	MsgAskQuestionFreeformLabel       MsgKey = "ask_question_freeform_label"
 	MsgAskQuestionFreeformSubmit      MsgKey = "ask_question_freeform_submit"
 	MsgAskqCardExpired                MsgKey = "askq_card_expired"
+	MsgAskqCardTimeout                MsgKey = "askq_card_timeout"
 	MsgAskqCardTooLong                MsgKey = "askq_card_too_long"
 	MsgAskQuestionMulti               MsgKey = "ask_question_multi"
 	MsgAskQuestionPrompt              MsgKey = "ask_question_prompt"
@@ -2864,11 +2865,18 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Enviar",
 	},
 	MsgAskqCardExpired: {
-		LangEnglish:            "This question has already been answered or is no longer active",
-		LangChinese:            "该问题已被回答或已失效",
-		LangTraditionalChinese: "該問題已被回答或已失效",
-		LangJapanese:           "この質問はすでに回答済みか、無効になっています",
-		LangSpanish:            "Esta pregunta ya fue respondida o ya no está activa",
+		LangEnglish:            "This question has already been answered or is no longer active — reply with a plain message to answer instead",
+		LangChinese:            "该问题已被回答或已失效，直接发文字即可作答",
+		LangTraditionalChinese: "該問題已被回答或已失效，直接發文字即可作答",
+		LangJapanese:           "この質問はすでに回答済みか、無効になっています。代わりにメッセージで回答を送信してください",
+		LangSpanish:            "Esta pregunta ya fue respondida o ya no está activa — responde con un mensaje normal",
+	},
+	MsgAskqCardTimeout: {
+		LangEnglish:            "This question card expired because it was not answered within 30 minutes. Reply with a plain message to continue",
+		LangChinese:            "该提问卡因超过 30 分钟未作答已失效——直接发文字即可继续",
+		LangTraditionalChinese: "該提問卡因超過 30 分鐘未作答已失效——直接發文字即可繼續",
+		LangJapanese:           "この質問カードは30分以内に回答がなかったため無効になりました。続けるにはメッセージを直接送信してください",
+		LangSpanish:            "Esta tarjeta de pregunta caducó porque no se respondió en 30 minutos. Responde con un mensaje normal para continuar",
 	},
 	MsgAskqCardTooLong: {
 		LangEnglish:            "Answer exceeds the 500-character limit and was not sent. Shorten it and submit again",

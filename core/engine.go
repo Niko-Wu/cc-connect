@@ -369,6 +369,10 @@ type Engine struct {
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
+	// askQuestionTimeout overrides askQuestionCardTimeout for tests; zero
+	// keeps the production default.
+	askQuestionTimeout time.Duration
+
 	providerSaveFunc        func(providerName string) error
 	providerAddSaveFunc     func(p ProviderConfig) error
 	providerRemoveSaveFunc  func(name string) error
@@ -730,6 +734,12 @@ type modelSwitchState struct {
 	target string
 	result string
 }
+
+// askQuestionCardTimeout is how long an AskUserQuestion prompt may stay
+// unanswered before the engine retires it. It matches platform/feishu's
+// askqClaimTTL (30 minutes): past that point the card's one-time tokens are
+// rejected anyway, so keeping the turn blocked would only strand it.
+const askQuestionCardTimeout = 30 * time.Minute
 
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
@@ -3697,6 +3707,16 @@ found:
 			return false
 		}
 
+		// The expiry watcher may have retired this prompt between lookupPending
+		// and here; anything arriving after that is stale and must not answer.
+		state.mu.Lock()
+		stillPending := state.pending == pending
+		state.mu.Unlock()
+		if !stillPending {
+			e.dropStaleAskQuestionCallback(p, msg, content)
+			return true
+		}
+
 		curIdx := pending.CurrentQuestion
 		q := pending.Questions[curIdx]
 		answer := e.resolveAskQuestionAnswer(q, content)
@@ -3719,10 +3739,23 @@ found:
 			return true
 		}
 
-		// All questions answered — build response and resolve
+		// All questions answered — build response and resolve.
 		updatedInput := buildAskQuestionResponse(pending.ToolInput, pending.Questions, pending.Answers)
 
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
+		// Claim the pending slot atomically before responding: the expiry
+		// watcher may fire concurrently, and exactly one of the two may send
+		// the permission response. Losing here means the prompt was retired.
+		state.mu.Lock()
+		if state.pending != pending {
+			state.mu.Unlock()
+			e.dropStaleAskQuestionCallback(p, msg, content)
+			return true
+		}
+		state.pending = nil
+		agentSession := state.agentSession
+		state.mu.Unlock()
+
+		if err := agentSession.RespondPermission(pending.RequestID, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: updatedInput,
 		}); err != nil {
@@ -3732,9 +3765,6 @@ found:
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
 		}
 
-		state.mu.Lock()
-		state.pending = nil
-		state.mu.Unlock()
 		pending.resolve()
 		return true
 	}
@@ -6183,6 +6213,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if isAskQuestion {
 				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
+				go e.watchAskQuestionExpiry(p, replyCtx, state, pending)
 			} else {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
@@ -12769,6 +12800,67 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 	}
 	sb.WriteString(fmt.Sprintf("\n%s", e.i18n.T(MsgAskQuestionNote)))
 	e.send(p, replyCtx, sb.String())
+}
+
+func (e *Engine) askQuestionExpiry() time.Duration {
+	if e.askQuestionTimeout > 0 {
+		return e.askQuestionTimeout
+	}
+	return askQuestionCardTimeout
+}
+
+// watchAskQuestionExpiry retires an unanswered AskUserQuestion prompt after
+// askQuestionExpiry(). It returns as soon as the prompt is resolved (answer,
+// permission decision, or session teardown), so a user who answers in time
+// never sees the expiry side effects.
+func (e *Engine) watchAskQuestionExpiry(p Platform, replyCtx any, state *interactiveState, pending *pendingPermission) {
+	timer := time.NewTimer(e.askQuestionExpiry())
+	defer timer.Stop()
+	select {
+	case <-pending.Resolved:
+		return
+	case <-e.ctx.Done():
+		return
+	case <-timer.C:
+	}
+	e.expireAskQuestion(p, replyCtx, state, pending)
+}
+
+// expireAskQuestion retires a question prompt that was never answered. It
+// claims the pending slot under state.mu so it cannot race a concurrent
+// answer, patches the card into a non-interactive expired state when the
+// platform supports it, tells the user how to continue, and unblocks the
+// turn with a deny — never with a fabricated answer.
+func (e *Engine) expireAskQuestion(p Platform, replyCtx any, state *interactiveState, pending *pendingPermission) {
+	state.mu.Lock()
+	if state.pending != pending {
+		// Answered, already expired, or the session was torn down.
+		state.mu.Unlock()
+		return
+	}
+	state.pending = nil
+	agentSession := state.agentSession
+	state.mu.Unlock()
+
+	notice := e.i18n.T(MsgAskqCardTimeout)
+	if exp, ok := p.(AskQuestionCardExpirer); ok {
+		if err := exp.ExpireAskQuestionCard(context.Background(), replyCtx, notice); err != nil {
+			slog.Warn("expire ask-question card failed", "platform", p.Name(), "error", err)
+		}
+	}
+	e.send(p, replyCtx, notice)
+
+	if agentSession != nil {
+		if err := agentSession.RespondPermission(pending.RequestID, PermissionResult{
+			Behavior: "deny",
+			Message:  "The question card expired after 30 minutes without an answer. Do not treat this as the user's answer; the user may reply in chat to continue.",
+		}); err != nil {
+			slog.Error("failed to send expired AskUserQuestion response",
+				"request_id", pending.RequestID, "error", err)
+		}
+	}
+	pending.resolve()
+	slog.Info("ask-question prompt expired", "request_id", pending.RequestID)
 }
 
 // waitOutgoing blocks on the per-platform outgoing rate limiter when enabled.

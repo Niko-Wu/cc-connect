@@ -1167,6 +1167,11 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 	// dispatching, so a stale card can never answer the wrong question.
 	askqClaimCard := func(notice string) *callback.CardActionTriggerResponse {
 		return &callback.CardActionTriggerResponse{
+			// A toast fires where the user clicked, so a stale click is
+			// acknowledged immediately instead of only repainting the card:
+			// without it the click looks dropped and users keep tapping other
+			// cards or give up.
+			Toast: &callback.Toast{Type: "warning", Content: notice},
 			Card: &callback.Card{
 				Type: "raw",
 				Data: simpleCard2("⏳", notice, "grey"),
@@ -1229,8 +1234,16 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 
 		claim, ok := p.askq.claim(token)
 		if !ok {
-			slog.Debug(p.tag()+": dropping stale ask-question callback",
-				"action", actionVal, "user", userID, "chat", chatID)
+			// Info, not Debug: a rejected click is the one card-flow symptom
+			// users report as "the button does nothing", and the token prefix is
+			// what tells apart a superseded card from an expired one.
+			short := token
+			if len(short) > 8 {
+				short = short[:8]
+			}
+			slog.Info(p.tag()+": dropping stale ask-question callback",
+				"action", actionVal, "user", userID, "chat", chatID,
+				"token_prefix", short, "token_present", token != "")
 			return askqClaimCard(claimNotice(func(c *askqClaim) string { return c.expiredNotice })), nil
 		}
 
@@ -4758,11 +4771,20 @@ func (p *Platform) buildReplyMessageReqBody(rc replyContext, msgType, content st
 }
 
 func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, content string) error {
+	_, err := p.replyMessageWithID(ctx, rc, msgType, content)
+	return err
+}
+
+// replyMessageWithID replies to the trigger message and returns the created
+// message id, which callers need when the message must be patched later (e.g.
+// retiring an unanswered ask-question card).
+func (p *Platform) replyMessageWithID(ctx context.Context, rc replyContext, msgType, content string) (string, error) {
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
 		Body(p.buildReplyMessageReqBody(rc, msgType, content)).
 		Build()
-	return p.withTransientRetry(ctx, "reply", func() error {
+	var msgID string
+	err := p.withTransientRetry(ctx, "reply", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "reply", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
 			resp, err := client.Im.Message.Reply(ctx, req, options...)
 			if err != nil {
@@ -4771,9 +4793,13 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 			if !resp.Success() {
 				return fmt.Errorf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
 			}
+			if resp.Data != nil && resp.Data.MessageId != nil {
+				msgID = *resp.Data.MessageId
+			}
 			return nil
 		})
 	})
+	return msgID, err
 }
 
 // createMessageReceiveIDType maps the reply context's receive ID type onto the
@@ -4791,6 +4817,13 @@ func createMessageReceiveIDType(receiveIDType string) string {
 }
 
 func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msgType, content, op string) error {
+	_, err := p.createMessageWithID(ctx, chatID, receiveIDType, msgType, content, op)
+	return err
+}
+
+// createMessageWithID creates a message and returns its id, for callers that
+// need to patch it later.
+func (p *Platform) createMessageWithID(ctx context.Context, chatID, receiveIDType, msgType, content, op string) (string, error) {
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType(createMessageReceiveIDType(receiveIDType)).
 		Body(larkim.NewCreateMessageReqBodyBuilder().
@@ -4799,7 +4832,8 @@ func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msg
 			Content(content).
 			Build()).
 		Build()
-	return p.withTransientRetry(ctx, op, func() error {
+	var msgID string
+	err := p.withTransientRetry(ctx, op, func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
 			resp, err := client.Im.Message.Create(ctx, req, options...)
 			if err != nil {
@@ -4808,9 +4842,13 @@ func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msg
 			if !resp.Success() {
 				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
 			}
+			if resp.Data != nil && resp.Data.MessageId != nil {
+				msgID = *resp.Data.MessageId
+			}
 			return nil
 		})
 	})
+	return msgID, err
 }
 
 func (p *Platform) withFreshTenantAccessTokenRetry(ctx context.Context, operation string, fn feishuRequestFunc) error {
